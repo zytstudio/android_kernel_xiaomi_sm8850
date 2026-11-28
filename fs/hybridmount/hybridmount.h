@@ -1,3 +1,9 @@
+// SPDX-License-Identifier: GPL-2.0-only
+//
+// Hybrid Mount VFS path redirection subsystem, forked from NoMount
+// (https://github.com/maxsteeel/nomount). Upstream copyright is retained; see
+// PROVENANCE and LICENSE in this directory.
+
 #ifndef _LINUX_HYBRIDMOUNT_H
 #define _LINUX_HYBRIDMOUNT_H
 
@@ -8,14 +14,20 @@
 #include <linux/rwsem.h>
 #include <linux/srcu.h>
 #include <linux/atomic.h>
+#include <linux/refcount.h>
 #include <linux/file.h>
 #include <linux/key-type.h>
 #include <linux/highmem.h>
 #include <linux/version.h>
 #include <linux/compat.h>
+#include <linux/exportfs.h>
 
 #define HYBRIDMOUNT_VERSION "hm1"
-#define HYBRIDMOUNT_MAGIC_SIG 0x4E4F4D4F554E54ULL /* upstream magic; replacement pending decision */
+/* HM-exclusive wire magic: ASCII "HYBRIDMO" read big-endian. Upstream uses "NOMOUNT"
+ * for the same purpose; replacing it means a stock nm CLI is rejected at preparse with
+ * -EFAULT instead of relying on the key type name alone to stay separate. The value is
+ * also the full_name_hash seed, so it must match src/vfs/protocol.rs::MAGIC exactly. */
+#define HYBRIDMOUNT_MAGIC_SIG 0x4859425249444D4FULL
 #define HM_FLAG_IS_DIR      (1 << 0)
 #define HM_FLAG_VIRTUAL_DIR (1 << 1)
 #define HM_FLAG_WHITEOUT    (1 << 2)
@@ -34,6 +46,8 @@ static void *hybridmount_art_root = NULL;
 static struct hm_uid_array __rcu *hybridmount_uids = NULL;
 static LIST_HEAD(hybridmount_rules_list);
 static LIST_HEAD(hybridmount_sb_list);
+/* Copies may still be referenced by open FDs after inode operations restore. */
+static LIST_HEAD(hybridmount_fop_list);
 static DECLARE_RWSEM(hybridmount_rwsem);
 DEFINE_STATIC_SRCU(hybridmount_srcu);
 
@@ -58,15 +72,13 @@ struct hm_iop {
     const struct inode_operations *orig_iop;
     struct hybridmount_dir_node *dir_node;
     struct rcu_head rcu;
-
-    /* Dentry Operations Hijacking */
-    struct dentry_operations fake_dops;
-    const struct dentry_operations *orig_dops;
 };
 
 struct hm_fop {
+    /* fake_fop must remain first for container_of and VFS dispatch. */
     struct file_operations fake_fop;  /* MUST be exactly at offset 0 */
     const struct file_operations *orig_fop;
+    struct list_head list;
     struct hybridmount_dir_node *dir_node;
     struct rcu_head rcu;
 };
@@ -74,6 +86,8 @@ struct hm_fop {
 struct hm_sop {
     struct super_operations fake_sop; /* MUST be exactly at offset 0 */
     const struct super_operations *orig_sop;
+    struct export_operations fake_eop;
+    const struct export_operations *orig_eop;
     const struct xattr_handler **orig_xattr;
     const struct xattr_handler **fake_xattr;
     struct super_block *sb;
@@ -83,8 +97,12 @@ struct hm_sop {
 
 struct hm_inode_info {
     struct path r_path;
+    /* Original target, independent of the module's backing directory. */
+    struct path native_path;
     struct hybridmount_dir_node *dir_node;
     u8 flags;
+    bool backing_child;
+    struct rcu_head rcu;
 };
 
 struct hybridmount_child_array {
@@ -99,6 +117,10 @@ struct hybridmount_dir_node {
     void __rcu *children;
     u64 bloom_mask;
     struct inode *v_inode;
+    /* All fabricated inodes, including displaced cache generations, pin this node. */
+    atomic_t inode_users;
+    /* One topology ownership ref plus readers which cross sleeping calls. */
+    refcount_t refs;
     union {
         unsigned long _tag_ptr;
         struct {
@@ -111,6 +133,9 @@ struct hybridmount_dir_node {
 
 struct hybridmount_rule {
     struct path r_path;
+    struct path native_path;
+    /* Keep the real parent with hijacked VFS operations alive while registered. */
+    struct path parent_path;
     struct hybridmount_dir_node *this_dir;
     unsigned long v_ino;
     u32 v_hash;
@@ -122,14 +147,19 @@ struct hybridmount_rule {
 
     struct hybridmount_dir_node *parent_dir;
     struct list_head list_node;
+    struct list_head topology_node;
     struct hybridmount_rule *next_uid;
     char paths[];
 };
 
 struct hm_rule_info {
+    /* Borrowed identity only; compare under RCU, never path_put this snapshot. */
+    struct path backing_path;
+    struct path native_identity;
     u16 flags;
     unsigned long v_ino;
     struct path r_path;
+    struct path native_path;
     struct hybridmount_dir_node *this_dir;
 };
 
@@ -151,15 +181,15 @@ static const struct inode_operations hm_dir_iops;
 /*** forward declarations ***/
 static struct dentry *hybridmount_hijacked_lookup(struct inode *dir, struct dentry *dentry, unsigned int flags);
 static int hybridmount_hijacked_iterate_dir(struct file *file, struct dir_context *ctx);
-static void hybridmount_hijacked_destroy_inode(struct inode *inode);
+static void hybridmount_hijacked_evict_inode(struct inode *inode);
 static void hybridmount_hijack_dentry_ops(struct inode *dir, struct dentry *dentry, bool injected);
 static void hm_free_rule(struct hybridmount_rule *rule);
 
 /* =====================================================================
  * Hybrid Mount VFS Offset Protocol
  * =====================================================================
- * 64-bit layout: [ 16-bit 'nm' ][ 16-bit 0 ][ 32-bit ID ] 
- * 32-bit layout: [ 16-bit 'nm' ][ 16-bit ID ]
+ * 64-bit layout: [ 16-bit 'hm' ][ 16-bit 0 ][ 32-bit ID ]
+ * 32-bit layout: [ 16-bit 'hm' ][ 16-bit ID ]
  */
 #define HM_SIG_16 0x686DULL /* "hm" in hex */
 static inline bool hm_is_virtual_pos(loff_t pos) {
@@ -176,11 +206,11 @@ static inline loff_t hm_pack_pos(int id) {
     return (HM_SIG_16 << 48) | (id & 0xFFFFFFFF);
 }
 
-static inline int hm_unpack_pos(loff_t pos) {
+static inline u32 hm_unpack_pos(loff_t pos) {
 #ifdef CONFIG_COMPAT
-    if (in_compat_syscall()) return (int)(pos & 0xFFFF);
+    if (in_compat_syscall()) return (u32)(pos & 0xFFFF);
 #endif
-    return (int)(pos & 0xFFFFFFFF);
+    return (u32)(pos & 0xFFFFFFFF);
 }
 
 /**** Adaptive Radix Tree Protocol ****/
@@ -287,7 +317,7 @@ static struct hybridmount_rule *hm_tree_search_exact(u16 len, const char *path, 
     return NULL;
 }
 
-static void hm_art_add_child(void **ref, u8 c, void *child)
+static int hm_art_add_child(void **ref, u8 c, void *child)
 {
     void *node = *ref;
     struct art_node *n = node;
@@ -298,10 +328,11 @@ static void hm_art_add_child(void **ref, u8 c, void *child)
             n4->keys[n->num_children] = c;
             n4->children[n->num_children] = child;
             n->num_children++;
-            return;
+            return 0;
         }
 
         struct art_node16 *n16 = kzalloc(sizeof(*n16), GFP_KERNEL);
+        if (!n16) return -ENOMEM;
         n16->n = n4->n;
         n16->n.type = ART_NODE16;
         memcpy(n16->keys, n4->keys, 4);
@@ -318,10 +349,11 @@ static void hm_art_add_child(void **ref, u8 c, void *child)
             n16->keys[n->num_children] = c;
             n16->children[n->num_children] = child;
             n->num_children++;
-            return;
+            return 0;
         }
 
         struct art_node48 *n48 = kzalloc(sizeof(*n48), GFP_KERNEL);
+        if (!n48) return -ENOMEM;
         n48->n = n16->n;
         n48->n.type = ART_NODE48;
         for (int i = 0; i < 16; i++) {
@@ -341,10 +373,11 @@ static void hm_art_add_child(void **ref, u8 c, void *child)
             n48->child_index[c] = pos + 1;
             n48->children[pos] = child;
             n->num_children++;
-            return;
+            return 0;
         }
 
         struct art_node256 *n256 = kzalloc(sizeof(*n256), GFP_KERNEL);
+        if (!n256) return -ENOMEM;
         n256->n = n48->n;
         n256->n.type = ART_NODE256;
         for (int i = 0; i < 256; i++) {
@@ -360,6 +393,7 @@ static void hm_art_add_child(void **ref, u8 c, void *child)
         n256->children[c] = child;
         n256->n.num_children++;
     }
+    return 0;
 }
 
 static void *hm_art_first_child(struct art_node *n)
@@ -378,24 +412,25 @@ static struct hybridmount_rule *hm_art_minimum(void *node)
     return ART_GET_LEAF(node);
 }
 
-static void hm_tree_insert(struct hybridmount_rule *new_rule)
+static int hm_tree_insert(struct hybridmount_rule *new_rule)
 {
     const char *key = hm_get_vpath(new_rule);
     void **child, **node_ref = &hybridmount_art_root;
     void *node;
     int depth = 0;
 
-    list_add_tail(&new_rule->list_node, &hybridmount_rules_list);
     while ((node = *node_ref)) {
         if (ART_IS_LEAF(node)) {
             struct hybridmount_rule *existing = ART_GET_LEAF(node);
             if (existing->v_len == new_rule->v_len && !memcmp(hm_get_vpath(existing), key, new_rule->v_len)) {
                 new_rule->next_uid = existing->next_uid;
                 existing->next_uid = new_rule;
-                return;
+                list_add_tail(&new_rule->list_node, &hybridmount_rules_list);
+                return 0;
             }
 
             struct art_node4 *n4 = kzalloc(sizeof(*n4), GFP_KERNEL);
+            if (!n4) return -ENOMEM;
             n4->n.type = ART_NODE4;
             n4->n.num_children = 2;
 
@@ -411,7 +446,8 @@ static void hm_tree_insert(struct hybridmount_rule *new_rule)
             n4->keys[1] = key[depth];
             n4->children[1] = ART_MAKE_LEAF(new_rule);
             *node_ref = n4;
-            return;
+            list_add_tail(&new_rule->list_node, &hybridmount_rules_list);
+            return 0;
         }
 
         struct art_node *n = node;
@@ -423,6 +459,7 @@ static void hm_tree_insert(struct hybridmount_rule *new_rule)
             while (p < max_cmp && borrowed_key[depth + p] == key[depth + p]) p++;
             if (p < n->prefix_len) {
                 struct art_node4 *n4 = kzalloc(sizeof(*n4), GFP_KERNEL);
+                if (!n4) return -ENOMEM;
                 n4->n.type = ART_NODE4;
                 n4->n.num_children = 2;
                 n4->n.prefix_len = p;
@@ -432,7 +469,8 @@ static void hm_tree_insert(struct hybridmount_rule *new_rule)
                 n4->keys[1] = key[depth + p];
                 n4->children[1] = ART_MAKE_LEAF(new_rule);
                 *node_ref = n4;
-                return;
+                list_add_tail(&new_rule->list_node, &hybridmount_rules_list);
+                return 0;
             }
         }
 
@@ -441,11 +479,15 @@ static void hm_tree_insert(struct hybridmount_rule *new_rule)
             node_ref = child;
             depth++;
         } else {
-            hm_art_add_child(node_ref, key[depth], ART_MAKE_LEAF(new_rule));
-            return;
+            int err = hm_art_add_child(node_ref, key[depth], ART_MAKE_LEAF(new_rule));
+            if (err) return err;
+            list_add_tail(&new_rule->list_node, &hybridmount_rules_list);
+            return 0;
         }
     }
     *node_ref = ART_MAKE_LEAF(new_rule);
+    list_add_tail(&new_rule->list_node, &hybridmount_rules_list);
+    return 0;
 }
 
 static void hm_art_free_tree(void *node)
@@ -538,18 +580,26 @@ static void hm_art_remove_leaf(void **ref, struct hybridmount_rule *target)
 }
 
 /* --- UIDs Array RCU Management --- */
+/* The array is kept sorted by uid so the per-lookup isolation check can bisect
+ * instead of scanning every entry. */
 static inline int hm_uid_add(uid_t target)
 {
     struct hm_uid_array *old, *new_arr;
-    int count = 0;
+    int count = 0, pos = 0;
+
     if ((old = rcu_dereference_protected(hybridmount_uids, lockdep_is_held(&hybridmount_rwsem)))) {
-        for (int i = 0; i < (count = old->count); i++) if (old->uids[i] == target) return -EEXIST;
+        count = old->count;
+        while (pos < count && old->uids[pos] < target) pos++;
+        if (pos < count && old->uids[pos] == target) return -EEXIST;
     }
 
     if (!(new_arr = kmalloc(sizeof(*new_arr) + (count + 1) * sizeof(uid_t), GFP_KERNEL))) return -ENOMEM;
     new_arr->count = count + 1;
-    if (old) memcpy(new_arr->uids, old->uids, count * sizeof(uid_t));
-    new_arr->uids[count] = target;
+    new_arr->uids[pos] = target;
+    if (old) {
+        if (pos > 0) memcpy(new_arr->uids, old->uids, pos * sizeof(uid_t));
+        if (pos < count) memcpy(new_arr->uids + pos + 1, old->uids + pos, (count - pos) * sizeof(uid_t));
+    }
     rcu_assign_pointer(hybridmount_uids, new_arr);
     if (old) kfree_rcu(old, rcu);
     return 0;
@@ -558,10 +608,16 @@ static inline int hm_uid_add(uid_t target)
 static inline int hm_uid_del(uid_t target)
 {
     struct hm_uid_array *old, *new_arr = NULL;
-    int count, target_idx = -1;
+    int count, lo = 0, hi, target_idx = -1;
 
     if (!(old = rcu_dereference_protected(hybridmount_uids, lockdep_is_held(&hybridmount_rwsem)))) return -ENOENT;
-    for (int i = 0; i < (count = old->count); i++) if (old->uids[i] == target) { target_idx = i; break; }
+    count = old->count;
+    hi = count;
+    while (lo < hi) {
+        int mid = lo + (hi - lo) / 2;
+        if (old->uids[mid] == target) { target_idx = mid; break; }
+        if (old->uids[mid] < target) lo = mid + 1; else hi = mid;
+    }
     if (target_idx < 0) return -ENOENT;
 
     if (count > 1) {
@@ -704,18 +760,10 @@ static inline struct hm_fop *hm_get_hm_fop(const struct file_operations *fop) {
 }
 
 static inline struct hm_sop *hm_get_hm_sop(const struct super_operations *sop) {
-    if (likely(sop) && sop->destroy_inode == hybridmount_hijacked_destroy_inode)
+    if (likely(sop) && sop->evict_inode == hybridmount_hijacked_evict_inode)
         return container_of(sop, struct hm_sop, fake_sop);
     return NULL;
 }
 
-#define HM_DOP_INITIALIZING ((const struct dentry_operations *)1L)
-static inline const struct dentry_operations *hm_get_orig_dops(struct hm_iop *iop)
-{
-    const struct dentry_operations *dops;
-    if (!iop) return NULL;
-    dops = smp_load_acquire(&iop->orig_dops);
-    return (dops == HM_DOP_INITIALIZING) ? NULL : dops;
-}
 
 #endif /* _LINUX_HYBRIDMOUNT_H */
